@@ -32,11 +32,11 @@ describe('determineBridgeEnabled -- white-box', () => {
     assert.equal(determineBridgeEnabled(), false);
   });
 
-  it('returns true when EVOLVE_BRIDGE unset but OPENCLAW_WORKSPACE is set', () => {
+  it('returns false when EVOLVE_BRIDGE unset even if OPENCLAW_WORKSPACE is set', () => {
     delete process.env.EVOLVE_BRIDGE;
     process.env.OPENCLAW_WORKSPACE = '/some/workspace';
     const { determineBridgeEnabled } = freshRequire('../src/evolve');
-    assert.equal(determineBridgeEnabled(), true);
+    assert.equal(determineBridgeEnabled(), false);
   });
 
   it('returns true when EVOLVE_BRIDGE explicitly "true"', () => {
@@ -71,11 +71,11 @@ describe('determineBridgeEnabled -- white-box', () => {
     assert.equal(determineBridgeEnabled(), true);
   });
 
-  it('returns false for EVOLVE_BRIDGE="" (empty string) without OPENCLAW_WORKSPACE', () => {
+  it('returns true for EVOLVE_BRIDGE="" (empty string) without OPENCLAW_WORKSPACE', () => {
     process.env.EVOLVE_BRIDGE = '';
     delete process.env.OPENCLAW_WORKSPACE;
     const { determineBridgeEnabled } = freshRequire('../src/evolve');
-    assert.equal(determineBridgeEnabled(), false);
+    assert.equal(determineBridgeEnabled(), true);
   });
 
   it('returns true for EVOLVE_BRIDGE="" (empty string) with OPENCLAW_WORKSPACE', () => {
@@ -113,8 +113,8 @@ describe('determineBridgeEnabled -- black-box via child_process', () => {
     assert.equal(runBridgeCheck({}), 'false');
   });
 
-  it('OpenClaw mode: bridge on', () => {
-    assert.equal(runBridgeCheck({ OPENCLAW_WORKSPACE: '/ws' }), 'true');
+  it('OpenClaw mode without explicit override: bridge stays off', () => {
+    assert.equal(runBridgeCheck({ OPENCLAW_WORKSPACE: '/ws' }), 'false');
   });
 
   it('explicit override: bridge forced on', () => {
@@ -218,6 +218,56 @@ describe('gep bridge helpers', () => {
       assert.equal(fs.readFileSync(artifact.promptPath, 'utf8'), 'Hello from GEP');
     } finally {
       fs.rmSync(memoryDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('local handoff artifact fallback', () => {
+  it('finds prompt/meta artifacts by run id even when exact legacy filename is absent', () => {
+    const evolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evolver-local-handoff-'));
+    const statePath = path.join(evolDir, 'evolution_solidify_state.json');
+    const handoffPath = path.join(evolDir, 'local_handoff_pending.json');
+
+    try {
+      fs.writeFileSync(statePath, JSON.stringify({
+        last_run: {
+          run_id: 'run-123',
+          cycleId: '0104',
+          selected_gene_id: 'gene-abc'
+        }
+      }, null, 2));
+      fs.writeFileSync(path.join(evolDir, 'gep_prompt_0104_run-123.txt'), 'prompt body');
+      fs.writeFileSync(path.join(evolDir, 'gep_prompt_0104_run-123.json'), '{"ok":true}');
+
+      const source = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
+      const match = source.match(/function persistLocalHandoff\(statePath\) \{[\s\S]*?\n\}/);
+      assert.ok(match, 'persistLocalHandoff source not found');
+
+      const readJsonSafe = (p) => {
+        try {
+          if (!fs.existsSync(p)) return null;
+          const raw = fs.readFileSync(p, 'utf8');
+          if (!raw.trim()) return null;
+          return JSON.parse(raw);
+        } catch {
+          return null;
+        }
+      };
+
+      const factory = new Function('fs', 'path', 'readJsonSafe', `return (${match[0]});`);
+      const persistLocalHandoff = factory(fs, path, readJsonSafe);
+
+      const payload = persistLocalHandoff(statePath);
+      assert.ok(payload, 'payload should be returned');
+      assert.equal(payload.run_id, 'run-123');
+      assert.equal(payload.prompt_path, path.join(evolDir, 'gep_prompt_0104_run-123.txt'));
+      assert.equal(payload.meta_path, path.join(evolDir, 'gep_prompt_0104_run-123.json'));
+
+      const saved = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
+      assert.equal(saved.prompt_path, payload.prompt_path);
+      assert.equal(saved.meta_path, payload.meta_path);
+    } finally {
+      fs.rmSync(evolDir, { recursive: true, force: true });
     }
   });
 });

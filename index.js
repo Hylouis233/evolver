@@ -51,6 +51,56 @@ function rejectPendingRun(statePath) {
   return false;
 }
 
+function persistLocalHandoff(statePath) {
+  try {
+    const state = readJsonSafe(statePath);
+    const lastRun = state && state.last_run ? state.last_run : null;
+    if (!lastRun || !lastRun.run_id) return null;
+
+    const evolDir = path.dirname(statePath);
+    const runId = String(lastRun.run_id);
+    const cycleId = String(lastRun.cycleId || 'cycle');
+    const exactBase = `gep_prompt_Cycle_#${cycleId}_${runId}`;
+    let promptPath = path.join(evolDir, exactBase + '.txt');
+    let metaPath = path.join(evolDir, exactBase + '.json');
+
+    if (!fs.existsSync(promptPath) || !fs.existsSync(metaPath)) {
+      const candidates = fs.readdirSync(evolDir)
+        .filter((name) => name.includes(runId) && /^gep_prompt_.*\.(txt|json)$/.test(name))
+        .sort();
+      const txt = candidates.find((name) => name.endsWith('.txt'));
+      const json = candidates.find((name) => name.endsWith('.json'));
+      if (txt) promptPath = path.join(evolDir, txt);
+      if (json) metaPath = path.join(evolDir, json);
+    }
+
+    const handoffPath = path.join(evolDir, 'local_handoff_pending.json');
+
+    const payload = {
+      type: 'LocalHandoffPending',
+      created_at: new Date().toISOString(),
+      reason: 'bridge_disabled',
+      run_id: runId,
+      cycle_id: cycleId,
+      selected_gene_id: lastRun.selected_gene_id || null,
+      prompt_path: fs.existsSync(promptPath) ? promptPath : null,
+      meta_path: fs.existsSync(metaPath) ? metaPath : null,
+      review_command: 'node index.js review',
+      approve_command: 'node index.js review --approve',
+      reject_command: 'node index.js review --reject',
+      summary: 'Bridge is disabled. Review or consume the generated GEP prompt locally instead of waiting for sessions_spawn handoff.',
+    };
+
+    const tmp = `${handoffPath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, handoffPath);
+    return payload;
+  } catch (e) {
+    console.warn('[Loop] Failed to persist local handoff: ' + (e.message || e));
+    return null;
+  }
+}
+
 function isPendingSolidify(state) {
   const lastRun = state && state.last_run ? state.last_run : null;
   const lastSolid = state && state.last_solidify ? state.last_solidify : null;
@@ -240,6 +290,10 @@ async function main() {
             if (String(process.env.EVOLVE_BRIDGE || '').toLowerCase() === 'false') {
               const stAfterRun = readJsonSafe(solidifyStatePath);
               if (isPendingSolidify(stAfterRun)) {
+                const handoff = persistLocalHandoff(solidifyStatePath);
+                if (handoff) {
+                  console.warn('[Loop] Bridge disabled; wrote local handoff: ' + path.join(path.dirname(solidifyStatePath), 'local_handoff_pending.json'));
+                }
                 const cleared = rejectPendingRun(solidifyStatePath);
                 if (cleared) {
                   console.warn('[Loop] Auto-rejected pending run because bridge is disabled in loop mode (state only, no rollback).');
@@ -351,6 +405,21 @@ async function main() {
         // Normal Single Run
         try {
             await evolve.run();
+            if (String(process.env.EVOLVE_BRIDGE || '').toLowerCase() === 'false') {
+              const { getEvolutionDir } = require('./src/gep/paths');
+              const solidifyStatePath = path.join(getEvolutionDir(), 'evolution_solidify_state.json');
+              const stAfterRun = readJsonSafe(solidifyStatePath);
+              if (isPendingSolidify(stAfterRun)) {
+                const handoff = persistLocalHandoff(solidifyStatePath);
+                if (handoff) {
+                  console.warn('[Run] Bridge disabled; wrote local handoff: ' + path.join(path.dirname(solidifyStatePath), 'local_handoff_pending.json'));
+                }
+                const cleared = rejectPendingRun(solidifyStatePath);
+                if (cleared) {
+                  console.warn('[Run] Auto-rejected pending run because bridge is disabled (state only, no rollback).');
+                }
+              }
+            }
         } catch (error) {
             console.error('Evolution failed:', error);
             process.exit(1);
@@ -903,5 +972,6 @@ module.exports = {
   main,
   readJsonSafe,
   rejectPendingRun,
+  persistLocalHandoff,
   isPendingSolidify,
 };
