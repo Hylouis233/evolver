@@ -19,6 +19,17 @@ function clip(text, maxChars) {
   return s.slice(0, Math.max(0, n - 40)) + '\n...[TRUNCATED]...\n';
 }
 
+function buildExecutorHandoff({ path: promptArtifactPath, metaPath }) {
+  return {
+    version: 1,
+    kind: 'gep_handoff',
+    prompt_artifact: {
+      path: promptArtifactPath,
+      meta_path: metaPath,
+    },
+  };
+}
+
 function writePromptArtifact({ memoryDir, cycleId, runId, prompt, meta }) {
   const dir = String(memoryDir || '').trim();
   if (!dir) throw new Error('bridge: missing memoryDir');
@@ -30,6 +41,7 @@ function writePromptArtifact({ memoryDir, cycleId, runId, prompt, meta }) {
   const metaPath = path.join(dir, base + '.json');
 
   fs.writeFileSync(promptPath, String(prompt || ''), 'utf8');
+  const executor = buildExecutorHandoff({ path: promptPath, metaPath });
   fs.writeFileSync(
     metaPath,
     JSON.stringify(
@@ -39,6 +51,7 @@ function writePromptArtifact({ memoryDir, cycleId, runId, prompt, meta }) {
         cycle_id: cycleId || null,
         run_id: runId || null,
         prompt_path: promptPath,
+        executor,
         meta: meta && typeof meta === 'object' ? meta : null,
       },
       null,
@@ -47,23 +60,27 @@ function writePromptArtifact({ memoryDir, cycleId, runId, prompt, meta }) {
     'utf8'
   );
 
-  return { promptPath, metaPath };
+  return { promptPath, metaPath, executor };
 }
 
-function renderSessionsSpawnCall({ task, agentId, label, cleanup }) {
+function renderSessionsSpawnCall({ task, agentId, label, cleanup, executor }) {
   const t = String(task || '').trim();
   if (!t) throw new Error('bridge: missing task');
-  const a = String(agentId || 'main');
   const l = String(label || 'gep_bridge');
   const c = cleanup ? String(cleanup) : 'delete';
 
+  const payload = { task: t, cleanup: c, label: l };
+  const a = String(agentId || '').trim();
+  if (a) payload.agentId = a;
+  if (executor && typeof executor === 'object') payload.executor = executor;
+
   // Output valid JSON so wrappers can parse with JSON.parse (not regex).
   // The wrapper uses lastIndexOf('sessions_spawn(') + JSON.parse to extract the task.
-  const payload = JSON.stringify({ task: t, agentId: a, cleanup: c, label: l });
-  return `sessions_spawn(${payload})`;
+  return `sessions_spawn(${JSON.stringify(payload)})`;
 }
 
 module.exports = {
+  buildExecutorHandoff,
   clip,
   writePromptArtifact,
   renderSessionsSpawnCall,

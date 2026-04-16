@@ -58,6 +58,37 @@ function getChangedFiles() {
   }
 }
 
+function smokeCheckBridgePayload() {
+  try {
+    const { renderSessionsSpawnCall, writePromptArtifact } = require(path.join(ROOT, 'src/gep/bridge.js'));
+    const legacyPayload = JSON.parse(renderSessionsSpawnCall({ task: 'compat smoke' }).slice('sessions_spawn('.length, -1));
+    if (legacyPayload.task !== 'compat smoke' || legacyPayload.cleanup !== 'delete' || legacyPayload.label !== 'gep_bridge' || 'executor' in legacyPayload || 'agentId' in legacyPayload) {
+      return { status: 'BROKEN', detail: 'default sessions_spawn payload changed' };
+    }
+
+    const tempDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'evolver-wrapper-compat-'));
+    try {
+      const artifact = writePromptArtifact({
+        memoryDir: tempDir,
+        cycleId: 'compat',
+        runId: 'smoke',
+        prompt: 'compat smoke',
+        meta: { source: 'check_wrapper_compat' },
+      });
+      const payload = JSON.parse(renderSessionsSpawnCall({ task: 'compat smoke', executor: artifact.executor }).slice('sessions_spawn('.length, -1));
+      if (!payload.executor || payload.executor.kind !== 'gep_handoff') {
+        return { status: 'BROKEN', detail: 'executor handoff payload missing or malformed' };
+      }
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    return { status: 'OK' };
+  } catch (e) {
+    return { status: 'ERROR', detail: `bridge smoke check failed: ${e.message}` };
+  }
+}
+
 function checkInterface(spec) {
   const fullPath = path.join(ROOT, spec.file);
   if (!fs.existsSync(fullPath)) {
@@ -94,6 +125,9 @@ function main() {
   }
 
   const results = contracts.map(checkInterface);
+  if (!diffMode || contracts.some(c => c.file === 'src/gep/bridge.js')) {
+    results.push({ file: 'src/gep/bridge.js#smoke', ...smokeCheckBridgePayload() });
+  }
   const broken = results.filter(r => r.status !== 'OK');
 
   for (const r of results) {
