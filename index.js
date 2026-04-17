@@ -114,7 +114,7 @@ function isBridgeEnabled(env = process.env) {
   if (raw !== undefined) {
     return String(raw).toLowerCase() !== 'false';
   }
-  return Boolean(env && env.OPENCLAW_WORKSPACE);
+  return false;
 }
 
 function isBridgeDisabled(env = process.env) {
@@ -254,9 +254,6 @@ async function main() {
         });
 
         process.env.EVOLVE_LOOP = 'true';
-        if (process.env.EVOLVE_BRIDGE === undefined && process.env.OPENCLAW_WORKSPACE) {
-          process.env.EVOLVE_BRIDGE = 'true';
-        }
         console.log(`Loop mode enabled (internal daemon, bridge=${isBridgeEnabled() ? 'true' : 'false'}, verbose=${isVerbose}).`);
 
         const { getEvolutionDir } = require('./src/gep/paths');

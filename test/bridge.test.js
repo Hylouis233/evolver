@@ -25,18 +25,18 @@ afterEach(() => {
 });
 
 describe('determineBridgeEnabled -- white-box', () => {
-  it('returns false when EVOLVE_BRIDGE unset and no OPENCLAW_WORKSPACE', () => {
+  it('returns true when EVOLVE_BRIDGE unset and no OPENCLAW_WORKSPACE', () => {
     delete process.env.EVOLVE_BRIDGE;
     delete process.env.OPENCLAW_WORKSPACE;
     const { determineBridgeEnabled } = freshRequire('../src/evolve');
-    assert.equal(determineBridgeEnabled(), false);
+    assert.equal(determineBridgeEnabled(), true);
   });
 
-  it('returns false when EVOLVE_BRIDGE unset even if OPENCLAW_WORKSPACE is set', () => {
+  it('returns true when EVOLVE_BRIDGE unset and OPENCLAW_WORKSPACE is set', () => {
     delete process.env.EVOLVE_BRIDGE;
     process.env.OPENCLAW_WORKSPACE = '/some/workspace';
     const { determineBridgeEnabled } = freshRequire('../src/evolve');
-    assert.equal(determineBridgeEnabled(), false);
+    assert.equal(determineBridgeEnabled(), true);
   });
 
   it('returns true when EVOLVE_BRIDGE explicitly "true"', () => {
@@ -109,12 +109,12 @@ describe('determineBridgeEnabled -- black-box via child_process', () => {
     }).trim();
   }
 
-  it('standalone mode: bridge off', () => {
-    assert.equal(runBridgeCheck({}), 'false');
+  it('standalone mode: bridge defaults on', () => {
+    assert.equal(runBridgeCheck({}), 'true');
   });
 
-  it('OpenClaw mode without explicit override: bridge stays off', () => {
-    assert.equal(runBridgeCheck({ OPENCLAW_WORKSPACE: '/ws' }), 'false');
+  it('OpenClaw mode without explicit override: bridge stays on', () => {
+    assert.equal(runBridgeCheck({ OPENCLAW_WORKSPACE: '/ws' }), 'true');
   });
 
   it('explicit override: bridge forced on', () => {
