@@ -658,6 +658,8 @@ async function main() {
     const { getEvolutionDir, getRepoRoot } = require('./src/gep/paths');
     const { loadGenes } = require('./src/gep/assetStore');
     const { execSync } = require('child_process');
+    const { gitListChangedFiles, normalizeRelPath } = require('./src/gep/gitOps');
+    const { isConstraintCountedPath } = require('./src/gep/policyCheck');
 
     const statePath = path.join(getEvolutionDir(), 'evolution_solidify_state.json');
     const state = readJsonSafe(statePath);
@@ -742,7 +744,20 @@ async function main() {
     console.log('='.repeat(60));
 
     if (args.includes('--approve')) {
+      const changedFiles = gitListChangedFiles({ repoRoot });
+      const constraintFiles = changedFiles.filter((f) => isConstraintCountedPath(normalizeRelPath(f), {
+        excludePrefixes: ['logs/', 'memory/', 'assets/gep/', 'node_modules/'],
+        excludeExact: ['event.json', 'temp_gep_output.json'],
+        excludeRegex: ['capsule', 'events?\\.jsonl$'],
+        includePrefixes: ['src/', 'scripts/'],
+        includeExact: ['index.js', 'package.json'],
+        includeExtensions: ['.js', '.json', '.ts'],
+      }));
       console.log('\n[Review] Approved. Running solidify...\n');
+      if (changedFiles.length > 0 && constraintFiles.length === 0) {
+        console.error('[Review] Hollow commit blocked: only GEP assets/metadata changed.');
+        process.exit(2);
+      }
       try {
         const res = solidify({
           intent: lastRun.intent || undefined,
