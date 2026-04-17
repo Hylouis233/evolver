@@ -109,6 +109,58 @@ function isPendingSolidify(state) {
   return String(lastSolid.run_id) !== String(lastRun.run_id);
 }
 
+function isBridgeEnabled(env = process.env) {
+  const raw = env ? env.EVOLVE_BRIDGE : undefined;
+  if (raw !== undefined) {
+    return String(raw).toLowerCase() !== 'false';
+  }
+  return Boolean(env && env.OPENCLAW_WORKSPACE);
+}
+
+function isBridgeDisabled(env = process.env) {
+  return !isBridgeEnabled(env);
+}
+
+function isSupervisorManaged(env = process.env) {
+  if (!env) return false;
+  if (env.INVOCATION_ID || env.SYSTEMD_EXEC_PID || env.JOURNAL_STREAM) return true;
+  if (String(env.SUPERVISED || '').toLowerCase() === '1') return true;
+  if (String(env.EVOLVER_SUPERVISED || '').toLowerCase() === 'true') return true;
+  return false;
+}
+
+function shouldDetachedRespawn(options = {}, env = process.env) {
+  const {
+    suicideEnabled = true,
+    cycleCount = 0,
+    maxCyclesPerProcess = Infinity,
+    memMb = 0,
+    maxRssMb = Infinity,
+  } = options;
+
+  if (!suicideEnabled) return false;
+  const recycleThresholdHit = cycleCount >= maxCyclesPerProcess || memMb > maxRssMb;
+  if (!recycleThresholdHit) return false;
+  return !isSupervisorManaged(env);
+}
+
+function getRecycleReason(options = {}) {
+  const {
+    cycleCount = 0,
+    maxCyclesPerProcess = Infinity,
+    memMb = 0,
+    maxRssMb = Infinity,
+  } = options;
+
+  if (cycleCount >= maxCyclesPerProcess) {
+    return `cycles=${cycleCount}>=${maxCyclesPerProcess}`;
+  }
+  if (memMb > maxRssMb) {
+    return `rssMb=${memMb.toFixed(0)}>${maxRssMb}`;
+  }
+  return 'threshold_not_hit';
+}
+
 function parseMs(v, fallback) {
   const n = parseInt(String(v == null ? '' : v), 10);
   if (Number.isFinite(n)) return Math.max(0, n);
@@ -202,10 +254,10 @@ async function main() {
         });
 
         process.env.EVOLVE_LOOP = 'true';
-        if (!process.env.EVOLVE_BRIDGE) {
-          process.env.EVOLVE_BRIDGE = 'false';
+        if (process.env.EVOLVE_BRIDGE === undefined && process.env.OPENCLAW_WORKSPACE) {
+          process.env.EVOLVE_BRIDGE = 'true';
         }
-        console.log(`Loop mode enabled (internal daemon, bridge=${process.env.EVOLVE_BRIDGE}, verbose=${isVerbose}).`);
+        console.log(`Loop mode enabled (internal daemon, bridge=${isBridgeEnabled() ? 'true' : 'false'}, verbose=${isVerbose}).`);
 
         const { getEvolutionDir } = require('./src/gep/paths');
         const solidifyStatePath = path.join(getEvolutionDir(), 'evolution_solidify_state.json');
@@ -287,7 +339,7 @@ async function main() {
             await evolve.run();
             ok = true;
 
-            if (String(process.env.EVOLVE_BRIDGE || '').toLowerCase() === 'false') {
+            if (isBridgeDisabled()) {
               const stAfterRun = readJsonSafe(solidifyStatePath);
               if (isPendingSolidify(stAfterRun)) {
                 const handoff = persistLocalHandoff(solidifyStatePath);
@@ -353,8 +405,15 @@ async function main() {
           // Suicide check (memory leak protection)
           if (suicideEnabled) {
             const memMb = process.memoryUsage().rss / 1024 / 1024;
-            if (cycleCount >= maxCyclesPerProcess || memMb > maxRssMb) {
-              console.log(`[Daemon] Restarting self (cycles=${cycleCount}, rssMb=${memMb.toFixed(0)})`);
+            const recycleOpts = {
+              suicideEnabled,
+              cycleCount,
+              maxCyclesPerProcess,
+              memMb,
+              maxRssMb,
+            };
+            if (shouldDetachedRespawn(recycleOpts)) {
+              console.log(`[Daemon] Restarting self (${getRecycleReason(recycleOpts)})`);
               try {
                 const { getEvolverLogPath } = require('./src/gep/paths');
                 const logFd = fs.openSync(getEvolverLogPath(), 'a');
@@ -371,6 +430,10 @@ async function main() {
               } catch (spawnErr) {
                 console.error('[Daemon] Spawn failed, continuing current process:', spawnErr.message);
               }
+            } else if (cycleCount >= maxCyclesPerProcess || memMb > maxRssMb) {
+              console.log(`[Daemon] Recycle threshold hit (${getRecycleReason(recycleOpts)}); exiting for supervisor-managed restart.`);
+              releaseLock();
+              process.exit(0);
             }
           }
 
@@ -405,7 +468,7 @@ async function main() {
         // Normal Single Run
         try {
             await evolve.run();
-            if (String(process.env.EVOLVE_BRIDGE || '').toLowerCase() === 'false') {
+            if (isBridgeDisabled()) {
               const { getEvolutionDir } = require('./src/gep/paths');
               const solidifyStatePath = path.join(getEvolutionDir(), 'evolution_solidify_state.json');
               const stAfterRun = readJsonSafe(solidifyStatePath);
@@ -615,8 +678,8 @@ async function main() {
     const repoRoot = getRepoRoot();
     let diff = '';
     try {
-      const unstaged = execSync('git diff', { cwd: repoRoot, encoding: 'utf8', timeout: 30000 }).trim();
-      const staged = execSync('git diff --cached', { cwd: repoRoot, encoding: 'utf8', timeout: 30000 }).trim();
+      const unstaged = execSync('git diff --no-ext-diff', { cwd: repoRoot, encoding: 'utf8', timeout: 30000 }).trim();
+      const staged = execSync('git diff --cached --no-ext-diff', { cwd: repoRoot, encoding: 'utf8', timeout: 30000 }).trim();
       const untracked = execSync('git ls-files --others --exclude-standard', { cwd: repoRoot, encoding: 'utf8', timeout: 10000 }).trim();
       if (staged) diff += '=== Staged Changes ===\n' + staged + '\n\n';
       if (unstaged) diff += '=== Unstaged Changes ===\n' + unstaged + '\n\n';
@@ -974,4 +1037,9 @@ module.exports = {
   rejectPendingRun,
   persistLocalHandoff,
   isPendingSolidify,
+  isBridgeEnabled,
+  isBridgeDisabled,
+  isSupervisorManaged,
+  shouldDetachedRespawn,
+  getRecycleReason,
 };
