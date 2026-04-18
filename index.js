@@ -3,6 +3,7 @@ const evolve = require('./src/evolve');
 const { solidify } = require('./src/gep/solidify');
 const path = require('path');
 const { getRepoRoot } = require('./src/gep/paths');
+const { buildResultArtifactPaths, writePromptArtifact } = require('./src/gep/bridge');
 try { require('dotenv').config({ path: path.join(getRepoRoot(), '.env') }); } catch (e) { console.warn('[Evolver] Warning: dotenv not found or failed to load .env'); }
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -74,6 +75,53 @@ function persistLocalHandoff(statePath) {
       if (json) metaPath = path.join(evolDir, json);
     }
 
+    if (!fs.existsSync(promptPath) || !fs.existsSync(metaPath)) {
+      const cycleLabel = cycleId ? `Cycle #${cycleId}` : 'Cycle';
+      const promptText = [
+        '[OPENCLAW_LOCAL_HANDOFF]',
+        'Bridge is disabled, so this run must be reviewed and completed locally.',
+        `Run ID: ${runId}`,
+        cycleId ? `Cycle ID: ${cycleId}` : null,
+        lastRun.selected_gene_id ? `Selected gene: ${lastRun.selected_gene_id}` : null,
+        lastRun.intent ? `Intent: ${lastRun.intent}` : null,
+        Array.isArray(lastRun.signals) && lastRun.signals.length ? `Signals: ${lastRun.signals.join(', ')}` : null,
+        lastRun.summary ? `Summary: ${lastRun.summary}` : null,
+        lastRun.active_task_title ? `Active task: ${lastRun.active_task_title}` : null,
+        `Complete the ${cycleLabel} changes locally, materialize patch.diff / result.json / metadata.json / execution.log, then use node index.js review --approve.`,
+        '[/OPENCLAW_LOCAL_HANDOFF]',
+      ].filter(Boolean).join('\n');
+      const artifact = writePromptArtifact({
+        memoryDir: evolDir,
+        cycleId,
+        runId,
+        prompt: promptText,
+        meta: {
+          source: 'persistLocalHandoff',
+          reason: 'bridge_disabled_prompt_missing',
+          state_path: statePath,
+          last_run: {
+            run_id: runId,
+            cycleId,
+            selected_gene_id: lastRun.selected_gene_id || null,
+            intent: lastRun.intent || null,
+            signals: Array.isArray(lastRun.signals) ? lastRun.signals : [],
+            summary: lastRun.summary || null,
+            active_task_title: lastRun.active_task_title || null,
+          },
+        },
+      });
+      if (artifact && artifact.promptPath && artifact.metaPath) {
+        promptPath = artifact.promptPath;
+        metaPath = artifact.metaPath;
+      }
+    }
+
+    const metaJson = fs.existsSync(metaPath) ? readJsonSafe(metaPath) : null;
+    const resultArtifacts = metaJson && metaJson.result_artifacts && typeof metaJson.result_artifacts === 'object'
+      ? metaJson.result_artifacts
+      : metaJson && metaJson.executor && metaJson.executor.result_artifacts && typeof metaJson.executor.result_artifacts === 'object'
+        ? metaJson.executor.result_artifacts
+        : buildResultArtifactPaths({ memoryDir: evolDir, cycleId, runId });
     const handoffPath = path.join(evolDir, 'local_handoff_pending.json');
 
     const payload = {
@@ -85,11 +133,13 @@ function persistLocalHandoff(statePath) {
       selected_gene_id: lastRun.selected_gene_id || null,
       prompt_path: fs.existsSync(promptPath) ? promptPath : null,
       meta_path: fs.existsSync(metaPath) ? metaPath : null,
+      result_artifacts: resultArtifacts,
       review_command: 'node index.js review',
       approve_command: 'node index.js review --approve',
       reject_command: 'node index.js review --reject',
       summary: 'Bridge is disabled. Review or consume the generated GEP prompt locally instead of waiting for sessions_spawn handoff.',
     };
+
 
     const tmp = `${handoffPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
@@ -100,6 +150,198 @@ function persistLocalHandoff(statePath) {
     return null;
   }
 }
+
+function readPendingHandoff(statePath) {
+  try {
+    const evolDir = path.dirname(statePath);
+    const handoffPath = path.join(evolDir, 'local_handoff_pending.json');
+    const payload = readJsonSafe(handoffPath);
+    if (!payload || typeof payload !== 'object') return null;
+    return { path: handoffPath, payload };
+  } catch (e) {
+    return null;
+  }
+}
+
+function hasMaterializedHandoffArtifacts(statePath) {
+  const handoff = readPendingHandoff(statePath);
+  if (!handoff || !handoff.payload) return false;
+  const payload = handoff.payload;
+  const promptPath = payload.prompt_path;
+  const metaPath = payload.meta_path;
+  if (!promptPath || !metaPath) return false;
+  if (!fs.existsSync(promptPath) || !fs.existsSync(metaPath)) return false;
+  try {
+    if (!String(fs.readFileSync(promptPath, 'utf8') || '').trim()) return false;
+    const meta = readJsonSafe(metaPath);
+    if (!meta || typeof meta !== 'object') return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function hasMaterializedResultArtifacts(statePath) {
+  const status = getMaterializedResultArtifactStatus(statePath);
+  return status.exists;
+}
+
+function getMaterializedResultArtifactStatus(statePath) {
+  const handoff = readPendingHandoff(statePath);
+  if (!handoff || !handoff.payload) {
+    return {
+      exists: false,
+      complete: false,
+      missing: ['result_artifacts'],
+      patchReady: false,
+      resultReady: false,
+      metadataReady: false,
+      executionLogReady: false,
+      handoffReady: false,
+      applyLogReady: false,
+    };
+  }
+  const resultArtifacts = handoff.payload.result_artifacts;
+  if (!resultArtifacts || typeof resultArtifacts !== 'object') {
+    return {
+      exists: false,
+      complete: false,
+      missing: ['result_artifacts'],
+      patchReady: false,
+      resultReady: false,
+      metadataReady: false,
+      executionLogReady: false,
+      handoffReady: false,
+      applyLogReady: false,
+    };
+  }
+  const patchPath = resultArtifacts.patchPath;
+  const resultJsonPath = resultArtifacts.resultPath;
+  const metadataJsonPath = resultArtifacts.metadataPath;
+  const executionLogPath = resultArtifacts.executionLogPath;
+  const handoffJsonPath = resultArtifacts.handoffPath;
+  const applyLogPath = resultArtifacts.applyLogPath;
+
+  const hasReadableJson = (p) => {
+    if (!p || !fs.existsSync(p)) return false;
+    const data = readJsonSafe(p);
+    return !!(data && typeof data === 'object');
+  };
+  const hasNonEmptyText = (p) => {
+    if (!p || !fs.existsSync(p)) return false;
+    try {
+      return !!String(fs.readFileSync(p, 'utf8') || '').trim();
+    } catch (e) {
+      return false;
+    }
+  };
+
+  const patchReady = hasNonEmptyText(patchPath);
+  const resultReady = hasReadableJson(resultJsonPath);
+  const metadataReady = hasReadableJson(metadataJsonPath);
+  const executionLogReady = hasNonEmptyText(executionLogPath);
+  const handoffReady = hasReadableJson(handoffJsonPath);
+  const applyLogReady = hasNonEmptyText(applyLogPath);
+  const missing = [];
+  if (!patchReady) missing.push('patch.diff');
+  if (!resultReady) missing.push('result.json');
+  if (!metadataReady) missing.push('metadata.json');
+  if (!executionLogReady) missing.push('execution.log');
+
+  return {
+    exists: patchReady || resultReady || metadataReady || executionLogReady || handoffReady || applyLogReady,
+    complete: patchReady && resultReady && metadataReady && executionLogReady,
+    missing,
+    patchReady,
+    resultReady,
+    metadataReady,
+    executionLogReady,
+    handoffReady,
+    applyLogReady,
+  };
+}
+
+function loadMaterializedResultSummary(statePath) {
+  const handoff = readPendingHandoff(statePath);
+  const resultArtifacts = handoff && handoff.payload && handoff.payload.result_artifacts && typeof handoff.payload.result_artifacts === 'object'
+    ? handoff.payload.result_artifacts
+    : null;
+  if (!resultArtifacts) return null;
+
+  const result = readJsonSafe(resultArtifacts.resultPath);
+  const metadata = readJsonSafe(resultArtifacts.metadataPath);
+  if (!result || !metadata) return null;
+
+  const files = Array.isArray(result.files)
+    ? result.files.map((f) => String(f)).filter(Boolean)
+    : [];
+  const status = String(result.status || metadata.status || 'unknown');
+  const runId = metadata.run_id || result.run_id || null;
+  const cycleId = metadata.cycle_id || result.cycle_id || null;
+  const executionLogPath = metadata.execution_log_path || result.execution_log_path || resultArtifacts.executionLogPath || null;
+
+  return {
+    status,
+    files,
+    runId: runId ? String(runId) : null,
+    cycleId: cycleId ? String(cycleId) : null,
+    executionLogPath: executionLogPath ? String(executionLogPath) : null,
+  };
+}
+
+function logMaterializedResultSummary(statePath) {
+  const summary = loadMaterializedResultSummary(statePath);
+  if (!summary) return false;
+  console.log(`[Review] Materialized result status: ${summary.status}`);
+  if (summary.files.length) console.log(`[Review] Materialized result files: ${summary.files.join(', ')}`);
+  if (summary.runId || summary.cycleId) {
+    const runLabel = summary.runId || '?';
+    const cycleSuffix = summary.cycleId ? ` (cycle ${summary.cycleId})` : '';
+    console.log(`[Review] Materialized run: ${runLabel}${cycleSuffix}`);
+  }
+  if (summary.executionLogPath) console.log(`[Review] Materialized execution log: ${summary.executionLogPath}`);
+  return true;
+}
+
+
+function tryApplyMaterializedPatch(statePath, repoRoot) {
+  const handoff = readPendingHandoff(statePath);
+  if (!handoff || !handoff.payload || !handoff.payload.result_artifacts) {
+    return { ok: false, reason: 'missing_result_artifacts' };
+  }
+
+  const patchPath = handoff.payload.result_artifacts.patchPath;
+  if (!patchPath || !fs.existsSync(patchPath)) {
+    return { ok: false, reason: 'missing_patch_path' };
+  }
+
+  let patchText = '';
+  try {
+    patchText = String(fs.readFileSync(patchPath, 'utf8') || '');
+  } catch (e) {
+    return { ok: false, reason: 'patch_read_failed', error: e.message || String(e) };
+  }
+  if (!patchText.trim()) {
+    return { ok: false, reason: 'empty_patch' };
+  }
+
+  const { execSync } = require('child_process');
+  try {
+    execSync(`git apply --check ${JSON.stringify(patchPath)}`, { cwd: repoRoot, encoding: 'utf8', timeout: 30000 });
+  } catch (e) {
+    return { ok: false, reason: 'patch_check_failed', error: e.message || String(e), patchPath };
+  }
+
+  try {
+    execSync(`git apply ${JSON.stringify(patchPath)}`, { cwd: repoRoot, encoding: 'utf8', timeout: 30000 });
+    return { ok: true, reason: 'patch_applied', patchPath };
+  } catch (e) {
+    return { ok: false, reason: 'patch_apply_failed', error: e.message || String(e), patchPath };
+  }
+}
+
+
+
 
 function isPendingSolidify(state) {
   const lastRun = state && state.last_run ? state.last_run : null;
@@ -741,8 +983,8 @@ async function main() {
     console.log('='.repeat(60));
 
     if (args.includes('--approve')) {
-      const changedFiles = gitListChangedFiles({ repoRoot });
-      const constraintFiles = changedFiles.filter((f) => isConstraintCountedPath(normalizeRelPath(f), {
+      let changedFiles = gitListChangedFiles({ repoRoot });
+      let constraintFiles = changedFiles.filter((f) => isConstraintCountedPath(normalizeRelPath(f), {
         excludePrefixes: ['logs/', 'memory/', 'assets/gep/', 'node_modules/'],
         excludeExact: ['event.json', 'temp_gep_output.json'],
         excludeRegex: ['capsule', 'events?\\.jsonl$'],
@@ -750,6 +992,47 @@ async function main() {
         includeExact: ['index.js', 'package.json'],
         includeExtensions: ['.js', '.json', '.ts'],
       }));
+      const evolDir = getEvolutionDir();
+      const statePath = path.join(evolDir, 'evolution_solidify_state.json');
+      const handoffReady = hasMaterializedHandoffArtifacts(statePath);
+      const resultStatus = getMaterializedResultArtifactStatus(statePath);
+      const resultReady = resultStatus.exists;
+      if (changedFiles.length === 0 && resultReady) {
+        if (!resultStatus.complete) {
+          console.error(`[Review] Approval blocked: result artifacts are incomplete; missing ${resultStatus.missing.join(', ')}.`);
+          process.exit(2);
+        }
+        const applyAttempt = tryApplyMaterializedPatch(statePath, repoRoot);
+        if (applyAttempt.ok) {
+          changedFiles = gitListChangedFiles({ repoRoot });
+          constraintFiles = changedFiles.filter((f) => isConstraintCountedPath(normalizeRelPath(f), {
+            excludePrefixes: ['logs/', 'memory/', 'assets/gep/', 'node_modules/'],
+            excludeExact: ['event.json', 'temp_gep_output.json'],
+            excludeRegex: ['capsule', 'events?\\.jsonl$'],
+            includePrefixes: ['src/', 'scripts/'],
+            includeExact: ['index.js', 'package.json'],
+            includeExtensions: ['.js', '.json', '.ts'],
+          }));
+          console.log(`[Review] Applied materialized patch: ${applyAttempt.patchPath}`);
+          logMaterializedResultSummary(statePath);
+        } else {
+          console.error(`[Review] Approval blocked: result artifacts exist but patch rehydrate failed (${applyAttempt.reason}).`);
+          if (applyAttempt.error) console.error('[Review] Rehydrate detail: ' + applyAttempt.error);
+          process.exit(2);
+        }
+      }
+      if (changedFiles.length === 0) {
+        if (resultReady) {
+          console.error('[Review] Approval blocked: no repo diff detected yet. Result artifacts exist, but result-file-based apply/rehydrate is still required before solidify.');
+          process.exit(2);
+        }
+        if (!handoffReady) {
+          console.error('[Review] Approval blocked: no repo diff and no materialized handoff artifacts. spawn accepted is not sufficient.');
+          process.exit(2);
+        }
+        console.error('[Review] Approval blocked: no repo diff detected yet. Handoff artifacts exist, but result-file-based apply/rehydrate is still required before solidify.');
+        process.exit(2);
+      }
       console.log('\n[Review] Approved. Running solidify...\n');
       if (changedFiles.length > 0 && constraintFiles.length === 0) {
         console.error('[Review] Hollow commit blocked: only GEP assets/metadata changed.');
